@@ -8,7 +8,7 @@ import { validatePrivateKey, validatePrivateKeyDeep } from './index.js'
 const NO_SPACE_OR_AT = /^[^\s@]+$/
 const HOSTNAME_LABEL = /^[a-zA-Z\d](?:[a-zA-Z\d-]{0,61}[a-zA-Z\d])?$/
 const IPV4_OCTET = /^(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$/
-const IPV6_BASIC = /^(?:[\da-fA-F]{1,4}:){7}[\da-fA-F]{1,4}$|^::1$|^::$/
+const IPV6_BASIC = /^[\da-fA-F:]+$/
 
 // local@domain, where the domain holds a dot with something on each side
 function isEmailAddress(value: string): boolean {
@@ -31,6 +31,30 @@ function isHostname(value: string): boolean {
 function isIPv4(value: string): boolean {
   const octets = value.split('.')
   return octets.length === 4 && octets.every((o) => IPV4_OCTET.test(o))
+}
+function isIPv4(value: string): boolean {
+  const octets = value.split('.')
+  return octets.length === 4 && octets.every((o) => IPV4_OCTET.test(o))
+}
+
+// 在这里添加 isIPv6
+function isIPv6(value: string): boolean {
+  const input = value.trim()
+  const address =
+    input.startsWith('[') && input.endsWith(']')
+      ? input.slice(1, -1)
+      : input
+
+  if (!address.includes(':') || address.includes('[') || address.includes(']')) {
+    return false
+  }
+
+  try {
+    new URL(`http://[${address}]/`)
+    return true
+  } catch {
+    return false
+  }
 }
 
 // Validation rule types
@@ -137,7 +161,7 @@ export const ValidationRules = {
       // Basic hostname/IP validation
       if (!value.trim()) return false
 
-      return isHostname(value) || isIPv4(value) || IPV6_BASIC.test(value)
+      return isHostname(value) || isIPv4(value) || isIPv6(value)
     }
   }),
 
