@@ -3,15 +3,15 @@ FROM node:22-bookworm-slim
 ENV NODE_ENV=production
 WORKDIR /opt
 
-RUN apt-get update \\
-    && apt-get install -y --no-install-recommends ca-certificates python3 make g++ \\
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates python3 make g++ \
     && rm -rf /var/lib/apt/lists/*
 
 # Build from the supplied WebSSH2 6.4.3 source; no floating Git branch or tag.
 COPY webssh2-source/ /opt/webssh2/
-RUN cd /opt/webssh2 \\
-    && npm ci --include=dev \\
-    && npm run build \\
+RUN cd /opt/webssh2 \
+    && npm ci --include=dev \
+    && npm run build \
     && npm prune --omit=dev
 
 WORKDIR /app
