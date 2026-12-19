@@ -19,12 +19,12 @@ COPY package.json ./
 RUN npm install --omit=dev
 COPY server.mjs ./
 
-ENV WEBSSH2_LISTEN_IP=127.0.0.1 \\
-    WEBSSH2_LISTEN_PORT=2222 \\
-    WEBSSH2_SSH_HOSTKEY_ENABLED=true \\
-    WEBSSH2_SSH_HOSTKEY_MODE=client \\
-    WEBSSH2_SSH_HOSTKEY_UNKNOWN_ACTION=prompt \\
-    WEBSSH2_AUTH_ALLOWED=password,publickey,keyboard-interactive \\
+ENV WEBSSH2_LISTEN_IP=127.0.0.1 \
+    WEBSSH2_LISTEN_PORT=2222 \
+    WEBSSH2_SSH_HOSTKEY_ENABLED=true \
+    WEBSSH2_SSH_HOSTKEY_MODE=client \
+    WEBSSH2_SSH_HOSTKEY_UNKNOWN_ACTION=prompt \
+    WEBSSH2_AUTH_ALLOWED=password,publickey,keyboard-interactive \
     WEBSSH2_HTTP_TRUST_PROXY=true
 
 EXPOSE 8080
