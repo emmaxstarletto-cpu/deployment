@@ -1,0 +1,66 @@
+services:
+  webssh2:
+    # Pinned by digest like nginx below; bump the tag and digest together (see README).
+    image: ghcr.io/billchurch/webssh2:6.4.1@sha256:aaf50dc753b53f14e42d923f74764e3e985031e3bafedcedd076e2cfa952dfb9
+    container_name: webssh2
+    environment:
+      WEBSSH2_LISTEN_PORT: 2222
+      WEBSSH2_HTTP_ORIGINS: https://localhost
+      # Trust X-Forwarded-* only from the nginx container's fixed address (see
+      # README, "Client addresses"), so logs and per-client limits see the
+      # browser's address, not nginx's. Never `true` or a hop count here.
+      WEBSSH2_HTTP_TRUST_PROXY: 172.29.88.10
+    expose:
+      - '2222'
+    restart: unless-stopped
+    networks:
+      - webssh
+
+  # One-shot init: generates the self-signed localhost pairs in certs/ (RSA,
+  # ECDSA P-384 and ML-DSA-87) that are missing, using the openssl (3.5) already
+  # in the nginx image.
+  certgen:
+    # Same pinned image as nginx below; bump both together (see README).
+    image: ghcr.io/linuxserver/nginx:1.30.8-r0-ls387@sha256:0b57538c31292eb86ad19e7e4212ea105052b00342d63c069abdde8f3e0c8e57
+    container_name: webssh2-certgen
+    user: '${PUID:-1000}:${PGID:-1000}'
+    entrypoint: ['/bin/sh', '/gen-cert.sh', '/certs']
+    volumes:
+      - ./gen-cert.sh:/gen-cert.sh:ro
+      - ./certs:/certs
+    network_mode: none
+    restart: 'no'
+
+  nginx:
+    image: ghcr.io/linuxserver/nginx:1.30.8-r0-ls387@sha256:0b57538c31292eb86ad19e7e4212ea105052b00342d63c069abdde8f3e0c8e57
+    container_name: webssh2-proxy
+    depends_on:
+      webssh2:
+        condition: service_started
+      certgen:
+        condition: service_completed_successfully
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: America/New_York
+    volumes:
+      # NGINX_CONF picks the TLS profile (see README): nginx.conf, the
+      # post-quantum browser-compatible default, or nginx-cnsa2.conf.
+      - ./${NGINX_CONF:-nginx.conf}:/config/nginx/site-confs/default.conf:ro
+      - ./certs:/certs:ro
+    ports:
+      - '443:443'
+    restart: unless-stopped
+    networks:
+      webssh:
+        # Fixed, so webssh2 can trust this one address (WEBSSH2_HTTP_TRUST_PROXY).
+        ipv4_address: 172.29.88.10
+
+networks:
+  webssh:
+    driver: bridge
+    ipam:
+      config:
+        # If this clashes with another network on your host, change it and the
+        # addresses above together.
+        - subnet: 172.29.88.0/24

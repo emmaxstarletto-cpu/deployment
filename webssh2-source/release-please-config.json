@@ -1,0 +1,23 @@
+{
+  "last-release-sha": "9a8af1ed5b42331c63c2af278cf53eb7c35eaf20",
+  "packages": {
+    ".": {
+      "release-type": "node",
+      "package-name": "webssh2-server",
+      "changelog-path": "CHANGELOG.md",
+      "changelog-sections": [
+        {"type": "feat", "section": "Features", "hidden": false},
+        {"type": "fix", "section": "Bug Fixes", "hidden": false},
+        {"type": "package", "section": "Package Updates", "hidden": false},
+        {"type": "perf", "section": "Performance Improvements", "hidden": false},
+        {"type": "refactor", "section": "Code Refactoring", "hidden": true},
+        {"type": "chore", "section": "Chores", "hidden": true},
+        {"type": "docs", "section": "Documentation", "hidden": true},
+        {"type": "style", "section": "Styles", "hidden": true},
+        {"type": "test", "section": "Tests", "hidden": true},
+        {"type": "build", "section": "Build System", "hidden": true},
+        {"type": "ci", "section": "Continuous Integration", "hidden": true}
+      ]
+    }
+  }
+}

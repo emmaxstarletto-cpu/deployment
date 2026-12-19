@@ -1,0 +1,199 @@
+services:
+  # Basic WebSSH2 service with environment variables
+  webssh2:
+    # Builds the repository's production Dockerfile (the context is relative
+    # to this file). Every service needs WEBSSH2_SESSION_SECRET exported,
+    # since compose checks the whole file.
+    build:
+      context: ..
+    ports:
+      - "2222:2222"
+    environment:
+      # Server Configuration
+      WEBSSH2_LISTEN_IP: "0.0.0.0"
+      WEBSSH2_LISTEN_PORT: 2222
+      
+      # Default SSH Connection
+      WEBSSH2_SSH_HOST: "ssh.example.com"
+      WEBSSH2_SSH_PORT: 22
+      WEBSSH2_SSH_TERM: "xterm-256color"
+      
+      # Security - Use modern algorithms
+      WEBSSH2_SSH_ALGORITHMS_PRESET: "modern"
+      
+      # Web Interface Customization
+      WEBSSH2_HEADER_TEXT: "Development SSH Gateway"
+      WEBSSH2_HEADER_BACKGROUND: "blue"
+      
+      # CORS Configuration for development
+      WEBSSH2_HTTP_ORIGINS: "http://localhost:*,https://localhost:*"
+      
+      # Session Configuration. There is no default here on purpose: set
+      # WEBSSH2_SESSION_SECRET in your shell or .env, for example with
+      # `openssl rand -hex 32`, and never reuse a value from documentation.
+      WEBSSH2_SESSION_SECRET: "${WEBSSH2_SESSION_SECRET:?set WEBSSH2_SESSION_SECRET to a random secret}"
+      WEBSSH2_SESSION_NAME: "webssh2_dev"
+      
+      # UI Options
+      WEBSSH2_OPTIONS_CHALLENGE_BUTTON: true
+      WEBSSH2_OPTIONS_ALLOW_REAUTH: true
+      WEBSSH2_OPTIONS_ALLOW_RECONNECT: true
+      WEBSSH2_OPTIONS_ALLOW_REPLAY: true
+      WEBSSH2_OPTIONS_AUTO_LOG: false
+
+      # Host key verification (SQLite store). See README "Seeding from inside
+      # the production container" for how to populate /data/hostkeys.db.
+      WEBSSH2_SSH_HOSTKEY_ENABLED: "true"
+      WEBSSH2_SSH_HOSTKEY_DB_PATH: /data/hostkeys.db
+
+      # Debug output (optional)
+      DEBUG: "webssh2:config,webssh2:envConfig"
+    
+    # Health check
+    healthcheck:
+      # The image has no curl; Node's fetch does the check.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:2222/ssh').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    
+    # Restart policy
+    restart: unless-stopped
+
+    # Named volume for /data. Named volumes inherit image ownership
+    # (node:node from the Dockerfile); bind mounts would auto-create as
+    # root and re-introduce EACCES. Operators who want a host-managed
+    # directory can change this to a bind mount AFTER running
+    # `chown 1000:1000 /path/on/host`.
+    volumes:
+      - hostkeys-data:/data
+
+  # Production-like configuration with strict security
+  webssh2-production:
+    build:
+      context: ..
+    ports:
+      - "2223:2222"
+    environment:
+      # Server Configuration
+      WEBSSH2_LISTEN_IP: "0.0.0.0"
+      WEBSSH2_LISTEN_PORT: 2222
+      
+      # SSH Configuration - No defaults for security
+      WEBSSH2_SSH_PORT: 22
+      WEBSSH2_SSH_TERM: "xterm-256color"
+      
+      # Strict security algorithms
+      WEBSSH2_SSH_ALGORITHMS_PRESET: "strict"
+      
+      # Production web interface
+      WEBSSH2_HEADER_TEXT: "Production SSH Gateway"
+      WEBSSH2_HEADER_BACKGROUND: "red"
+      
+      # Restricted CORS for production
+      WEBSSH2_HTTP_ORIGINS: "https://ssh.example.com,https://admin.example.com"
+      
+      # Session security: load the secret from your secret manager into
+      # the environment that runs compose.
+      WEBSSH2_SESSION_NAME: "webssh2_prod"
+      WEBSSH2_SESSION_SECRET: "${WEBSSH2_SESSION_SECRET:?set WEBSSH2_SESSION_SECRET to a random secret}"
+      
+      # Disable some features for security
+      WEBSSH2_OPTIONS_CHALLENGE_BUTTON: false
+      WEBSSH2_OPTIONS_AUTO_LOG: true
+      WEBSSH2_OPTIONS_ALLOW_REPLAY: false
+      
+      # SSH Security
+      WEBSSH2_SSH_DISABLE_INTERACTIVE_AUTH: false
+      WEBSSH2_SSH_READY_TIMEOUT: 10000
+      WEBSSH2_SSH_KEEPALIVE_INTERVAL: 60000
+    
+    # Production health check
+    healthcheck:
+      # The image has no curl; Node's fetch does the check.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:2222/ssh').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    
+    restart: unless-stopped
+
+  # Custom algorithm configuration example
+  webssh2-custom:
+    build:
+      context: ..
+    ports:
+      - "2224:2222"
+    environment:
+      # Server Configuration
+      WEBSSH2_LISTEN_PORT: 2222
+      
+      # Custom SSH algorithms (individual configuration)
+      WEBSSH2_SSH_ALGORITHMS_CIPHER: "aes256-gcm@openssh.com,aes128-gcm@openssh.com"
+      WEBSSH2_SSH_ALGORITHMS_KEX: "ecdh-sha2-nistp256,ecdh-sha2-nistp384"
+      WEBSSH2_SSH_ALGORITHMS_HMAC: "hmac-sha2-256,hmac-sha2-512"
+      WEBSSH2_SSH_ALGORITHMS_COMPRESS: "none"
+      WEBSSH2_SSH_ALGORITHMS_SERVER_HOST_KEY: "ecdsa-sha2-nistp256,ssh-rsa"
+      
+      # Header customization
+      WEBSSH2_HEADER_TEXT: "Custom Configuration"
+      WEBSSH2_HEADER_BACKGROUND: "purple"
+      
+      # Session configuration (see the webssh2 service above)
+      WEBSSH2_SESSION_SECRET: "${WEBSSH2_SESSION_SECRET:?set WEBSSH2_SESSION_SECRET to a random secret}"
+    
+    restart: unless-stopped
+
+  # Legacy system support example
+  webssh2-legacy:
+    build:
+      context: ..
+    ports:
+      - "2225:2222"
+    environment:
+      # Server Configuration
+      WEBSSH2_LISTEN_PORT: 2222
+      
+      # Legacy SSH systems support
+      WEBSSH2_SSH_ALGORITHMS_PRESET: "legacy"
+      WEBSSH2_SSH_TERM: "vt100"
+      WEBSSH2_SSH_READY_TIMEOUT: 30000
+      
+      # Header for legacy systems
+      WEBSSH2_HEADER_TEXT: "Legacy System Gateway"
+      WEBSSH2_HEADER_BACKGROUND: "orange"
+      
+      # Allow older authentication methods
+      WEBSSH2_SSH_DISABLE_INTERACTIVE_AUTH: false
+      WEBSSH2_SSH_ALWAYS_SEND_KEYBOARD_INTERACTIVE: true
+    
+    restart: unless-stopped
+
+  # Multi-environment with external config
+  webssh2-configmap:
+    build:
+      context: ..
+    ports:
+      - "2226:2222"
+    env_file:
+      - .env.webssh2
+    environment:
+      # Override specific values
+      WEBSSH2_HEADER_TEXT: "ConfigMap Environment"
+      WEBSSH2_HEADER_BACKGROUND: "teal"
+    
+    restart: unless-stopped
+
+# Networks (optional)
+networks:
+  default:
+    driver: bridge
+
+# Volumes (optional - for persistent session storage)
+volumes:
+  webssh2_sessions:
+    driver: local
+  hostkeys-data:
+    driver: local

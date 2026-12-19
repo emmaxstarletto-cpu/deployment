@@ -1,0 +1,216 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master, develop, feat/**, release-please--branches--** ]
+  pull_request:
+    branches: [ '**' ]
+  workflow_dispatch:
+
+jobs:
+  build-lint-test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '^22.23.4'
+          cache: 'npm'
+
+      - name: Install dependencies
+        # Skip lifecycle scripts so a compromised dependency cannot execute
+        # arbitrary code in CI; the scripts this pipeline actually needs are
+        # re-run explicitly in the next step.
+        run: npm ci --ignore-scripts
+
+      - name: Restore native/runtime dependencies
+        # better-sqlite3 is the only runtime-critical native module (host-key
+        # store); its prebuilt binding is fetched by its install script.
+        run: npm rebuild better-sqlite3
+
+      - name: Lint
+        # Server ESLint, then the client workspace's ESLint and html-validate.
+        run: npm run lint
+
+      - name: Typecheck
+        # Server, then the client workspace.
+        run: npm run typecheck
+
+      - name: Build
+        # The client (into dist/public), then the server.
+        run: npm run build
+
+      - name: Unit/Integration tests
+        # Server Vitest, then the client's node --test suite.
+        run: npm run test
+
+      - name: Security audit
+        run: npm audit --audit-level=high
+
+      - name: Verify registry signatures (and provenance where published)
+        run: npm audit signatures
+
+      - name: Client audit gate
+        run: node client/scripts/audit-gate.mjs
+
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+          ignore-unfixed: true
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@9e0d7b8d25671d64c341c19c0152d693099fb5ba # v4.35.5
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+  dependency-review:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Dependency Review
+        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
+
+  docker-image-scan:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    concurrency:
+      group: docker-image-scan-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+    # The publishing token (DOCKER_TOKEN) lives in the `release`
+    # environment and never reaches PR jobs. The login below only raises the
+    # anonymous pull rate limit, so it uses an optional pull-only token, is
+    # skipped when that secret is not set, and falls back to anonymous pulls
+    # when the login fails (an expired token).
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      # Every path the Dockerfile COPYs must be listed here, or a PR that
+      # changes only that path skips the scan. Keep it in step with the
+      # Dockerfile's COPY lines; the rest is the scan's own definition.
+      - id: filter
+        uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
+        with:
+          filters: |
+            image:
+              - 'Dockerfile'
+              - '.dockerignore'
+              - 'docker/**'
+              - 'package.json'
+              - 'package-lock.json'
+              - 'client/**'
+              - 'scripts/**'
+              - 'tsconfig*.json'
+              - 'types/**'
+              - 'app/**'
+              - 'index.ts'
+              - 'LICENSE'
+              - 'README.md'
+              - '.trivyignore'
+              - '.trivyignore.yaml'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/docker-publish.yml'
+
+      - name: Note when nothing image-relevant changed
+        if: steps.filter.outputs.image != 'true'
+        run: echo "No image-relevant changes; passing required check as a no-op."
+
+      - name: Note fork PR skip
+        if: >-
+          steps.filter.outputs.image == 'true' &&
+          github.event.pull_request.head.repo.full_name != github.repository
+        run: echo "Fork PR; image scan skipped (advisory; main-branch scan is the gate)."
+
+      - name: Note dependabot PR skip
+        if: >-
+          steps.filter.outputs.image == 'true' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.actor == 'dependabot[bot]'
+        run: echo "Dependabot PR; image scan skipped (advisory; main-branch scan is the gate). GitHub does not expose repo secrets to dependabot-triggered workflows by default, so the Docker Hub login required here cannot succeed."
+
+      # Only whether the pull token is set leaves this step; the secrets
+      # themselves reach just the login step's inputs.
+      - name: Check for the Docker Hub pull token
+        id: pull_token
+        if: >-
+          steps.filter.outputs.image == 'true' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.actor != 'dependabot[bot]'
+        env:
+          HAS_USERNAME: ${{ secrets.DOCKER_USERNAME != '' }}
+          HAS_TOKEN: ${{ secrets.DOCKER_PULL_TOKEN != '' }}
+        run: |
+          if [ "$HAS_USERNAME" = true ] && [ "$HAS_TOKEN" = true ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::DOCKER_PULL_TOKEN is not set; pulling from Docker Hub anonymously'
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Non-fatal: an expired or revoked pull token falls back to anonymous
+      # pulls instead of failing this required check.
+      - name: Login to Docker Hub (raise anon rate-limit)
+        if: steps.pull_token.outputs.present == 'true'
+        continue-on-error: true
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PULL_TOKEN }}
+
+      - name: Set up buildx
+        if: >-
+          steps.filter.outputs.image == 'true' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.actor != 'dependabot[bot]'
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Build amd64 image for scanning
+        if: >-
+          steps.filter.outputs.image == 'true' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.actor != 'dependabot[bot]'
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: .
+          load: true
+          tags: webssh2:pr-${{ github.event.pull_request.number }}
+          platforms: linux/amd64
+          cache-from: type=gha,scope=publish-refs/heads/main
+
+      - name: Trivy image scan
+        if: >-
+          steps.filter.outputs.image == 'true' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.actor != 'dependabot[bot]'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: webssh2:pr-${{ github.event.pull_request.number }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+          cache: true
+          trivyignores: .trivyignore.yaml

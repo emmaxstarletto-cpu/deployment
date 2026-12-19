@@ -1,0 +1,1020 @@
+name: docker-publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_latest:
+        description: 'Also move the latest tag (only for the newest release, given as release_tag)'
+        default: 'false'
+        required: true
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      release_tag:
+        description: 'Release tag to build (e.g. webssh2-server-v2.3.5); leave blank to build main. Dispatch from main only.'
+        default: ''
+        required: false
+        type: string
+  release:
+    types:
+      - published
+  push:
+    branches:
+      - main
+    # Only rebuild when files that actually affect the image change.
+    # Workflow-only and docs-only commits skip this build; `release:published`
+    # and `workflow_dispatch` are unaffected.
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'app/**'
+      - 'client/**'
+      - 'index.ts'
+      - 'types/**'
+      - 'scripts/**'
+      - 'tsconfig.json'
+      - 'tsconfig.build.json'
+      - 'LICENSE'
+      - 'README.md'
+      # The scan policy: an ignore-only change rebuilds and rescans main.
+      - '.trivyignore.yaml'
+      - '.github/workflows/docker-publish.yml'
+
+concurrency:
+  # Event-scoped so the release-publish run and the main-push run never
+  # contend for one slot. GitHub cancels a *pending* run when a newer run
+  # joins the same group (even with cancel-in-progress: false) — that
+  # starved the v5.0.1 release run, which lost its semver tags and notes.
+  group: image-publish-${{ github.event_name == 'push' && 'main' || 'release' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    # Skip push events whose commit carries a release tag (the release event handles it)
+    if: |
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(main): release webssh2-server')
+    permissions:
+      contents: read
+    # NOTE: only secret-free scalars are exposed as outputs. Image names and
+    # metadata tags/labels contain the owner ("billchurch"), which equals the
+    # DOCKER_USERNAME secret value — GitHub scrubs secret-containing job outputs
+    # to empty across jobs, so those are computed inside the consuming jobs
+    # (build = labels, merge = tags) instead of passed from here.
+    outputs:
+      has_release: ${{ steps.release_meta.outputs.has_release }}
+      semver_full: ${{ steps.release_meta.outputs.semver_full }}
+      semver_minor: ${{ steps.release_meta.outputs.semver_minor }}
+      semver_major: ${{ steps.release_meta.outputs.semver_major }}
+      effective_ref_name: ${{ steps.ctx.outputs.effective_ref_name }}
+      publish_latest: ${{ steps.latest.outputs.publish_latest }}
+      sync_hub_description: ${{ steps.hub_description.outputs.sync }}
+      # The commit every later checkout builds: a dispatched release tag's
+      # commit SHA (resolved and validated below), otherwise the event's own
+      # commit. Never a ref name: a branch can move between jobs, and the
+      # image would then carry code from a later push under this run's tags.
+      # Always a full commit SHA, so build also uses it as the image's
+      # org.opencontainers.image.revision label.
+      checkout_ref: ${{ steps.dispatch.outputs.release_sha || github.sha }}
+      # 'true' when github.sha is the commit built, so metadata-action's
+      # type=sha tag names it. 'false' on a release_tag dispatch, where
+      # github.sha is main's head: the sha- tag is then built from
+      # checkout_ref (the tag's commit) instead, in each consuming job.
+      sha_is_event_commit: ${{ steps.dispatch.outputs.release_sha == '' }}
+    steps:
+      # A manual dispatch runs from main only, and its release_tag must name an
+      # existing release tag with a published GitHub Release. The tag is
+      # resolved here to its commit SHA, and every checkout of a dispatch
+      # builds that SHA: a short tag name given to actions/checkout resolves
+      # as a branch first, so a same-named branch could otherwise supply the
+      # code published under the release's tags. A branch named like the tag
+      # fails the dispatch outright. The release is checked here, before any
+      # build, because merge pushes the semver tags before it edits the
+      # release's notes: a missing release would leave them live but unsigned.
+      # Lookups branch on the HTTP status, never on gh's error text.
+      - name: Validate dispatch ref and release_tag
+        id: dispatch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::workflow_dispatch is allowed only from main (got ${GITHUB_REF})"
+            exit 1
+          fi
+          if [ -z "$RELEASE_TAG_INPUT" ]; then
+            exit 0
+          fi
+          if [[ ! "$RELEASE_TAG_INPUT" =~ ^webssh2-server-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release_tag must match webssh2-server-vX.Y.Z"
+            exit 1
+          fi
+          # The HTTP status of a GET, or empty when there was no response.
+          http_status() {
+            local path="$1"
+            gh api -i --silent "$path" 2>/dev/null | awk 'NR == 1 { print $2; exit }' || true
+          }
+          repo_api="repos/${GITHUB_REPOSITORY}"
+          # Fail closed: only a 404 means no such branch.
+          status=$(http_status "${repo_api}/git/ref/heads/${RELEASE_TAG_INPUT}")
+          if [ "$status" = "200" ]; then
+            echo "::error::a branch named ${RELEASE_TAG_INPUT} exists; delete it before rebuilding the release tag"
+            exit 1
+          elif [ "$status" != "404" ]; then
+            echo "::error::could not check for a branch named ${RELEASE_TAG_INPUT} (HTTP ${status:-no response})"
+            exit 1
+          fi
+          status=$(http_status "${repo_api}/releases/tags/${RELEASE_TAG_INPUT}")
+          if [ "$status" = "404" ]; then
+            echo "::error::${RELEASE_TAG_INPUT} has no published GitHub Release"
+            exit 1
+          elif [ "$status" != "200" ]; then
+            echo "::error::could not look up the release ${RELEASE_TAG_INPUT} (HTTP ${status:-no response})"
+            exit 1
+          fi
+          status=$(http_status "${repo_api}/git/ref/tags/${RELEASE_TAG_INPUT}")
+          if [ "$status" = "404" ]; then
+            echo "::error::release tag ${RELEASE_TAG_INPUT} does not exist"
+            exit 1
+          elif [ "$status" != "200" ]; then
+            echo "::error::could not look up release tag ${RELEASE_TAG_INPUT} (HTTP ${status:-no response})"
+            exit 1
+          fi
+          obj=$(gh api "${repo_api}/git/ref/tags/${RELEASE_TAG_INPUT}" \
+                --jq '.object.type + " " + .object.sha')
+          # Peel an annotated tag (possibly nested) down to its commit.
+          read -r type sha <<< "$obj"
+          for _ in 1 2 3 4 5; do
+            [ "$type" = "tag" ] || break
+            if ! obj=$(gh api "${repo_api}/git/tags/${sha}" \
+                  --jq '.object.type + " " + .object.sha'); then
+              echo "::error::could not peel annotated tag ${RELEASE_TAG_INPUT} (${sha})"
+              exit 1
+            fi
+            read -r type sha <<< "$obj"
+          done
+          if [ "$type" != "commit" ] || [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::release tag ${RELEASE_TAG_INPUT} does not resolve to a commit (${type} ${sha})"
+            exit 1
+          fi
+          echo "Release tag ${RELEASE_TAG_INPUT} is commit ${sha}"
+          echo "release_sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ steps.dispatch.outputs.release_sha || github.sha }}
+
+      - name: Normalize git ref context
+        id: ctx
+        env:
+          RELEASE_TAG_NAME: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
+        run: |
+          ref="${GITHUB_REF:-}"
+          ref_name="${GITHUB_REF_NAME:-}"
+          release_tag="${RELEASE_TAG_NAME:-}"
+
+          if [ -n "$release_tag" ]; then
+            ref="refs/tags/$release_tag"
+            ref_name="$release_tag"
+          elif [ -z "$ref" ] && [ -n "$ref_name" ]; then
+            ref="refs/tags/$ref_name"
+          fi
+
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$ref_name" != webssh2-server-v* ]]; then
+            tag_at_head=$(git describe --tags --exact-match HEAD 2>/dev/null || echo "")
+            if [[ "$tag_at_head" =~ ^webssh2-server-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              ref="refs/tags/$tag_at_head"
+              ref_name="$tag_at_head"
+            fi
+          fi
+
+          {
+            echo "effective_ref=$ref"
+            echo "effective_ref_name=$ref_name"
+          } >> "$GITHUB_OUTPUT"
+          echo "Effective ref_name: $ref_name"
+
+      - name: Derive release semver tags
+        id: release_meta
+        env:
+          EFFECTIVE_REF_NAME: ${{ steps.ctx.outputs.effective_ref_name }}
+        run: |
+          ref_name="${EFFECTIVE_REF_NAME:-}"
+          prefix='webssh2-server-v'
+          if [[ "$ref_name" =~ ^${prefix}([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            patch="${BASH_REMATCH[3]}"
+            {
+              echo "has_release=true"
+              echo "semver_full=${major}.${minor}.${patch}"
+              echo "semver_minor=${major}.${minor}"
+              echo "semver_major=${major}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "has_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # "Newest" is the release GitHub flags as Latest (release-please sets it),
+      # never a draft or prerelease. Empty when none is flagged or the lookup
+      # fails, so the guards below fail closed; continue-on-error keeps a failed
+      # lookup from blocking a release's image build (it only skips the Hub
+      # description). Used by the latest guard and the Hub description.
+      - name: Find the newest release
+        id: newest
+        if: github.event_name != 'push'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          newest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 \
+            --json tagName,isLatest,isDraft,isPrerelease \
+            --jq '.[] | select(.isLatest==true and .isDraft==false and .isPrerelease==false) | .tagName')
+          echo "tag=${newest}" >> "$GITHUB_OUTPUT"
+          echo "Newest release: ${newest:-none}"
+
+      # `latest` moves only for the newest published release. A release event
+      # moves it when its tag is the release flagged Latest; a backport, an
+      # older line or a prerelease leaves it alone. A failed or empty lookup
+      # fails closed with a warning (the image still builds). A dispatch moves
+      # it only when asked explicitly, and only for the newest release:
+      # anything else fails before a build. Push events never move it.
+      - name: Decide whether to move latest
+        id: latest
+        env:
+          PUBLISH_LATEST: ${{ inputs.publish_latest || 'false' }}
+          EFFECTIVE_REF_NAME: ${{ steps.ctx.outputs.effective_ref_name }}
+          NEWEST: ${{ steps.newest.outputs.tag }}
+          NEWEST_OUTCOME: ${{ steps.newest.outcome }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+            publish=false
+            if [ -z "$NEWEST" ]; then
+              reason="no release is flagged Latest"
+              if [ "$NEWEST_OUTCOME" != "success" ]; then
+                reason="the newest-release lookup failed"
+              fi
+              echo "::warning::${reason}, so latest was not moved. If ${EFFECTIVE_REF_NAME} is the newest release, re-run docker-publish with workflow_dispatch: release_tag=${EFFECTIVE_REF_NAME}, publish_latest=true"
+            elif [ "$EFFECTIVE_REF_NAME" = "$NEWEST" ]; then
+              publish=true
+            else
+              echo "::notice::${EFFECTIVE_REF_NAME} is not the newest release (${NEWEST}); latest was not moved"
+            fi
+            echo "publish_latest=${publish}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ] || [ "$PUBLISH_LATEST" != "true" ]; then
+            echo "publish_latest=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$EFFECTIVE_REF_NAME" =~ ^webssh2-server-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::publish_latest=true needs release_tag set to the newest release (got '${EFFECTIVE_REF_NAME}')"
+            exit 1
+          fi
+          if [ -z "$NEWEST" ] || [ "$EFFECTIVE_REF_NAME" != "$NEWEST" ]; then
+            echo "::error::publish_latest=true only for the newest release (${NEWEST:-none}); got ${EFFECTIVE_REF_NAME}"
+            exit 1
+          fi
+          echo "publish_latest=true" >> "$GITHUB_OUTPUT"
+
+      # The Docker Hub overview follows the newest release only, so it syncs
+      # exactly when `latest` moves: a release event for the release flagged
+      # Latest, or a dispatch that moved latest (which required the newest
+      # release). A backport, an older line or a prerelease must not overwrite
+      # it with that tag's older text.
+      - name: Decide whether to sync the Docker Hub description
+        id: hub_description
+        env:
+          PUBLISH_LATEST: ${{ steps.latest.outputs.publish_latest }}
+        run: |
+          set -euo pipefail
+          sync=false
+          if [ "$PUBLISH_LATEST" = "true" ]; then
+            sync=true
+          fi
+          echo "sync=${sync}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    # DOCKER_TOKEN is a secret of the `release` environment.
+    environment: release
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      # The scan policy tracks main, not the tree being built: a dispatch
+      # that rebuilds an older release_tag checks out a tree that may predate
+      # .trivyignore.yaml (or carry stale entries). After the checkout above,
+      # whose clean would remove it.
+      - name: Checkout main .trivyignore.yaml for scan suppression
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: main
+          path: scan-policy
+          sparse-checkout: |
+            .trivyignore.yaml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Check required secrets
+        env:
+          DOCKERHUB_USER: ${{ secrets.DOCKER_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DOCKERHUB_USER" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo '::error::DOCKER_USERNAME and DOCKER_TOKEN secrets are required' >&2
+            exit 1
+          fi
+
+      # Docker Hub first: setup-buildx pulls the BuildKit image from Docker
+      # Hub, and anonymous pulls from shared runners get rate-limited.
+      - name: Login to Docker Hub
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+      # No setup-qemu-action: each arch builds on its native runner.
+      - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The sha- tag of a release_tag dispatch, from the commit prepare
+      # chose (computed here: job outputs that hold image names are scrubbed).
+      - name: Short commit for the sha- tag
+        id: short_sha
+        env:
+          CHECKOUT_REF: ${{ needs.prepare.outputs.checkout_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CHECKOUT_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::checkout_ref is not a commit SHA: ${CHECKOUT_REF}"
+            exit 1
+          fi
+          echo "short=${CHECKOUT_REF:0:7}" >> "$GITHUB_OUTPUT"
+
+      # Compute OCI labels locally (image names contain the owner = a secret
+      # value, so they can't be passed as job outputs from prepare). The
+      # revision label names the commit checked out above: metadata-action
+      # would use github.sha, which is main's head on a release-tag dispatch.
+      # A custom label replaces the default of the same name.
+      - id: meta
+        uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf # v6.0.0
+        with:
+          images: |
+            docker.io/billchurch/webssh2
+            ghcr.io/billchurch/webssh2
+          labels: |
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.checkout_ref }}
+          tags: |
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.publish_latest == 'true' }}
+            type=raw,value=main,enable=${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'release' && github.event.action == 'published') }}
+            type=raw,value=${{ needs.prepare.outputs.semver_full }},priority=900,enable=${{ needs.prepare.outputs.has_release == 'true' }}
+            type=raw,value=${{ needs.prepare.outputs.semver_minor }},enable=${{ needs.prepare.outputs.has_release == 'true' }}
+            type=raw,value=${{ needs.prepare.outputs.semver_major }},enable=${{ needs.prepare.outputs.has_release == 'true' }}
+            type=ref,event=branch,enable=${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref != 'refs/heads/main' }}
+            type=sha,enable=${{ needs.prepare.outputs.sha_is_event_commit == 'true' }}
+            type=raw,value=sha-${{ steps.short_sha.outputs.short }},enable=${{ needs.prepare.outputs.sha_is_event_commit != 'true' }}
+
+      # The browser client is built from client/ inside the image; its banner
+      # carries the commit sha and date. The build context has no .git, so
+      # pass them in (client/client/src/build-info.mjs validates both). The
+      # checkout must be the commit prepare chose, which the revision label
+      # and the sha- tag name.
+      - name: Resolve client build info
+        id: build_info
+        env:
+          CHECKOUT_REF: ${{ needs.prepare.outputs.checkout_ref }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$CHECKOUT_REF" ]; then
+            echo "::error::checked out ${head}, expected ${CHECKOUT_REF}"
+            exit 1
+          fi
+          {
+            echo "git_sha=$(git rev-parse --short HEAD)"
+            echo "git_commit_date=$(git log -1 --format=%cI HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      # PHASE 1 (do not merge with the push build — keeps the Trivy gate
+      # fail-closed: scan must pass BEFORE anything is pushed).
+      - name: Build image for scan + smoke
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          platforms: ${{ matrix.platform }}
+          tags: local/webssh2:scan
+          build-args: |
+            GIT_SHA=${{ steps.build_info.outputs.git_sha }}
+            GIT_COMMIT_DATE=${{ steps.build_info.outputs.git_commit_date }}
+          cache-from: type=gha,scope=publish-${{ matrix.arch }}-${{ github.ref }}
+          cache-to: type=gha,mode=max,scope=publish-${{ matrix.arch }}-${{ github.ref }}
+
+      - name: Trivy image scan (fail closed)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: local/webssh2:scan
+          format: sarif
+          output: trivy-image-${{ matrix.arch }}.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+          cache: true
+          trivyignores: scan-policy/.trivyignore.yaml
+          # Keep --severity CRITICAL,HIGH applied to BOTH SARIF generation and
+          # exit-code evaluation; without this trivy-action unsets TRIVY_SEVERITY
+          # in sarif mode and silently disables the gate.
+          limit-severities-for-sarif: 'true'
+
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@9e0d7b8d25671d64c341c19c0152d693099fb5ba # v4.35.5
+        with:
+          sarif_file: trivy-image-${{ matrix.arch }}.sarif
+          category: trivy-image-${{ matrix.arch }}
+
+      - name: Smoke-test image
+        run: |
+          CID=$(docker run -d --rm -e DEBUG=webssh2:* local/webssh2:scan)
+          for _ in $(seq 1 30); do
+            if docker logs "$CID" 2>&1 | grep -q "server started successfully"; then
+              docker stop "$CID"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$CID"
+          docker stop "$CID" || true
+          exit 1
+
+      # PHASE 2: scan/smoke passed -> push this arch by digest to BOTH registries
+      # (gha cache makes this a near-instant re-export, no recompile).
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_SHA=${{ steps.build_info.outputs.git_sha }}
+            GIT_COMMIT_DATE=${{ steps.build_info.outputs.git_commit_date }}
+          outputs: |
+            type=image,"name=docker.io/billchurch/webssh2,ghcr.io/billchurch/webssh2",push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=publish-${{ matrix.arch }}-${{ github.ref }}
+          cache-to: type=gha,mode=max,scope=publish-${{ matrix.arch }}-${{ github.ref }}
+
+      - name: Export digest
+        run: |
+          mkdir -p digests
+          digest="${{ steps.build.outputs.digest }}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest: $digest"; exit 1; }
+          echo "$digest" > "digests/${{ matrix.arch }}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 5
+
+  merge:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    environment: release
+    # id-token and attestations sign and attest the pushed index (ADR 0014).
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    # A bare digest holds no secret value, so it survives the cross-job
+    # output scrubbing that empties anything containing the owner.
+    outputs:
+      ghcr_digest: ${{ steps.ghcr_digest.outputs.digest }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
+
+      - name: Validate digests
+        run: |
+          for a in amd64 arm64; do
+            d=$(cat "digests/$a")
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest for $a: $d"; exit 1; }
+          done
+
+      # Docker Hub first, as above. This job only runs `buildx imagetools`,
+      # which talks to the registries directly, so the docker driver is
+      # enough and no BuildKit container is pulled.
+      - name: Login to Docker Hub
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+      - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        with:
+          driver: docker
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The sha- tag of a release_tag dispatch, from the commit prepare
+      # chose (computed here: job outputs that hold image names are scrubbed).
+      - name: Short commit for the sha- tag
+        id: short_sha
+        env:
+          CHECKOUT_REF: ${{ needs.prepare.outputs.checkout_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CHECKOUT_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::checkout_ref is not a commit SHA: ${CHECKOUT_REF}"
+            exit 1
+          fi
+          echo "short=${CHECKOUT_REF:0:7}" >> "$GITHUB_OUTPUT"
+
+      # Compute the tag list locally (it contains the owner = a secret value, so
+      # it can't be passed as a job output from prepare). Same rules as build.
+      - id: meta
+        uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf # v6.0.0
+        with:
+          images: |
+            docker.io/billchurch/webssh2
+            ghcr.io/billchurch/webssh2
+          tags: |
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.publish_latest == 'true' }}
+            type=raw,value=main,enable=${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'release' && github.event.action == 'published') }}
+            type=raw,value=${{ needs.prepare.outputs.semver_full }},priority=900,enable=${{ needs.prepare.outputs.has_release == 'true' }}
+            type=raw,value=${{ needs.prepare.outputs.semver_minor }},enable=${{ needs.prepare.outputs.has_release == 'true' }}
+            type=raw,value=${{ needs.prepare.outputs.semver_major }},enable=${{ needs.prepare.outputs.has_release == 'true' }}
+            type=ref,event=branch,enable=${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref != 'refs/heads/main' }}
+            type=sha,enable=${{ needs.prepare.outputs.sha_is_event_commit == 'true' }}
+            type=raw,value=sha-${{ steps.short_sha.outputs.short }},enable=${{ needs.prepare.outputs.sha_is_event_commit != 'true' }}
+
+      - name: Create and verify multi-arch manifests (atomic, both registries)
+        id: manifest
+        env:
+          PREPARE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          AMD64=$(cat digests/amd64); ARM64=$(cat digests/arm64)
+          for NAME in docker.io/billchurch/webssh2 ghcr.io/billchurch/webssh2; do
+            mapfile -t TAGS < <(printf '%s\n' "${PREPARE_TAGS}" | grep "^${NAME}:")
+            if [ "${#TAGS[@]}" -eq 0 ]; then
+              echo "::error::no tags resolved for ${NAME}"; exit 1
+            fi
+            TAG_ARGS=()
+            for t in "${TAGS[@]}"; do TAG_ARGS+=(--tag "$t"); done
+            docker buildx imagetools create "${TAG_ARGS[@]}" \
+              "${NAME}@${AMD64}" "${NAME}@${ARM64}"
+            # Verify the just-created manifest lists both platforms.
+            plats=$(docker buildx imagetools inspect "${TAGS[0]}" \
+              --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}} {{end}}')
+            case "$plats" in
+              *linux/amd64*) ;; *) echo "::error::${NAME} missing amd64: $plats"; exit 1;; esac
+            case "$plats" in
+              *linux/arm64*) ;; *) echo "::error::${NAME} missing arm64: $plats"; exit 1;; esac
+            echo "Verified ${NAME}: $plats"
+          done
+
+      # The index mirror-quay copies to quay.io. continue-on-error: this step
+      # must never fail the Docker Hub and ghcr publish; mirror-quay fails on
+      # an empty digest instead.
+      - name: Record the ghcr index digest
+        id: ghcr_digest
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          DIGEST=$(docker buildx imagetools inspect "ghcr.io/billchurch/webssh2:${VERSION}" \
+            --format '{{.Manifest.Digest}}')
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad ghcr index digest: $DIGEST"; exit 1; }
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      # Docker Hub and ghcr only: quay.io isn't mirrored yet at this point.
+      # release-notes-quay adds its block once mirror-quay has succeeded.
+      - name: Update release notes with Docker images
+        if: ${{ needs.prepare.outputs.has_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.effective_ref_name }}
+          SEMVER_FULL: ${{ needs.prepare.outputs.semver_full }}
+          SEMVER_MINOR: ${{ needs.prepare.outputs.semver_minor }}
+          SEMVER_MAJOR: ${{ needs.prepare.outputs.semver_major }}
+          PUBLISH_LATEST: ${{ needs.prepare.outputs.publish_latest }}
+        run: |
+          set -euo pipefail
+          IMAGE_DIGEST=$(docker buildx imagetools inspect \
+            "docker.io/billchurch/webssh2:${SEMVER_FULL}" --format '{{.Manifest.Digest}}')
+          [[ -n "$IMAGE_DIGEST" ]] || { echo "::error::empty manifest digest"; exit 1; }
+
+          CURRENT_BODY=$(gh release view "$RELEASE_TAG" --json body --jq '.body')
+          MARKER="<!-- docker-images:${SEMVER_FULL} -->"
+          if grep -qF -- "$MARKER" <<<"$CURRENT_BODY"; then
+            echo "::notice::Docker section already present for ${SEMVER_FULL}; skipping"
+            exit 0
+          fi
+
+          # The pull lines for one image. latest only when this run moved it
+          # (not for a backport, an older line or a prerelease).
+          pulls() {
+            if [ "$PUBLISH_LATEST" = "true" ]; then
+              printf 'docker pull %s:latest\n' "$1"
+            fi
+            printf 'docker pull %s:%s\n' "$1" "$SEMVER_FULL" "$1" "$SEMVER_MINOR" "$1" "$SEMVER_MAJOR"
+          }
+          HUB_PULLS=$(pulls billchurch/webssh2)
+          GHCR_PULLS=$(pulls ghcr.io/billchurch/webssh2)
+
+          DOCKER_SECTION="
+
+          ## 🐳 Docker Images
+
+          This release is available as multi-platform Docker images (linux/amd64, linux/arm64):
+
+          ### Docker Hub
+          \`\`\`bash
+          ${HUB_PULLS}
+          \`\`\`
+
+          ### GitHub Container Registry
+          \`\`\`bash
+          ${GHCR_PULLS}
+          \`\`\`
+
+          **Image Digest:** \`${IMAGE_DIGEST}\`
+
+          **Links:**
+          - [Docker Hub Repository](https://hub.docker.com/r/billchurch/webssh2)
+          - [GitHub Container Registry](https://github.com/billchurch/webssh2/pkgs/container/webssh2)
+
+          ${MARKER}
+          "
+          gh release edit "$RELEASE_TAG" --notes "${CURRENT_BODY}${DOCKER_SECTION}"
+
+      # Only the local signing action, from the ref this workflow runs on.
+      - name: Check out the signing action
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      # Last, so a signing failure fails the job without skipping the steps
+      # above (ADR 0014).
+      - name: Sign and attest (Docker Hub)
+        uses: ./.github/actions/sign-image
+        with:
+          image: docker.io/billchurch/webssh2
+          subject-name: index.docker.io/billchurch/webssh2
+          tag: ${{ steps.meta.outputs.version }}
+
+      - name: Sign and attest (GHCR)
+        uses: ./.github/actions/sign-image
+        with:
+          image: ghcr.io/billchurch/webssh2
+          tag: ${{ steps.meta.outputs.version }}
+
+  # Sync the Docker Hub overview from docs/DOCKERHUB.md, only for the newest
+  # release: prepare's hub_description step sets sync_hub_description from
+  # the publish_latest decision, itself from the isLatest lookup. A published release
+  # qualifies only if it is the one flagged Latest (not a backport, an older
+  # line or a prerelease); a dispatch only if it moved `latest`.
+  # Uses its own token (DOCKERHUB_DESCRIPTION_TOKEN, `release` environment);
+  # DOCKER_TOKEN is not reused. Without that secret it warns and skips.
+  dockerhub-description:
+    needs: [prepare, merge]
+    if: |
+      ((github.event_name == 'release' && github.event.action == 'published' && !github.event.release.prerelease) ||
+       github.event_name == 'workflow_dispatch') &&
+      needs.prepare.outputs.sync_hub_description == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Check for the description token
+        id: token
+        env:
+          DESCRIPTION_TOKEN: ${{ secrets.DOCKERHUB_DESCRIPTION_TOKEN }}
+        run: |
+          if [ -z "$DESCRIPTION_TOKEN" ]; then
+            echo '::warning::DOCKERHUB_DESCRIPTION_TOKEN is not set; skipping the Docker Hub description update'
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        if: steps.token.outputs.present == 'true'
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          sparse-checkout: docs/DOCKERHUB.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Update the Docker Hub description
+        if: steps.token.outputs.present == 'true'
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_DESCRIPTION_TOKEN }}
+          repository: billchurch/webssh2
+          readme-filepath: docs/DOCKERHUB.md
+          short-description: 'Browser-based SSH client: an xterm.js terminal proxied to SSH servers over WebSocket.'
+
+  # Mirror the ghcr index to quay.io by digest (same digest and tags, signed
+  # by this workflow). It runs after merge and is continue-on-error, so a
+  # quay failure never fails or delays the Docker Hub and ghcr publish, nor
+  # the run's conclusion; it ends with a ::warning:: instead. To retry,
+  # re-run this job, or dispatch a new run of this workflow (which mirrors
+  # that run's index). A re-run refuses to copy when ghcr has moved any of
+  # the tags since merge.
+  # Keyless: no quay secret is stored. The job logs in as the quay.io org
+  # robot named by the QUAY_ROBOT variable of the `release` environment
+  # (Write on the quay repository only), whose federation trusts issuer
+  # https://token.actions.githubusercontent.com and subject
+  # repo:billchurch/webssh2:environment:release. Without QUAY_ROBOT it warns
+  # and skips. Tags are computed here, not passed from prepare: they
+  # contain the owner, which output scrubbing would empty.
+  mirror-quay:
+    needs: [prepare, merge]
+    runs-on: ubuntu-24.04
+    environment: release
+    # Non-fatal: a quay failure must not fail the run, or the base-image
+    # rebuild chain (ADR 0009, which needs a successful docker-publish) would
+    # depend on quay. The last step warns when it fails.
+    continue-on-error: true
+    # A hung registry call must not hold the run open.
+    timeout-minutes: 30
+    # packages: read pulls from ghcr. id-token logs in to quay.io (OIDC
+    # federation, no stored quay secret) and, with attestations, signs and
+    # attests the quay copy (ADR 0014).
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+      attestations: write
+    # 'true' only when the copy, its verify and the signing all succeeded;
+    # empty when the job skipped (no QUAY_ROBOT) or failed. release-notes-quay
+    # reads it. No image name, so output scrubbing leaves it alone.
+    outputs:
+      mirrored: ${{ steps.done.outputs.mirrored }}
+    env:
+      # The quay repository. Also set in rebuild-release-tags.yml.
+      QUAY_IMAGE: quay.io/webssh2/webssh2
+    steps:
+      - name: Check for the quay robot
+        id: creds
+        env:
+          QUAY_ROBOT: ${{ vars.QUAY_ROBOT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$QUAY_ROBOT" ]; then
+            echo '::warning::The QUAY_ROBOT variable is not set in the release environment; skipping the quay.io mirror'
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Only the local actions, from the ref this workflow runs on.
+      - name: Check out the local actions
+        if: steps.creds.outputs.present == 'true'
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      # This job only runs `buildx imagetools` against ghcr.io and quay.io, so
+      # the docker driver is enough: no BuildKit container is pulled from
+      # Docker Hub, and no Docker Hub login is needed.
+      - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        if: steps.creds.outputs.present == 'true'
+        with:
+          driver: docker
+      # Keyless: an OIDC token exchanged for a one-hour robot token.
+      - name: Log in to quay.io (OIDC robot federation)
+        if: steps.creds.outputs.present == 'true'
+        uses: ./.github/actions/quay-login
+        with:
+          robot: ${{ vars.QUAY_ROBOT }}
+      - name: Login to GitHub Container Registry
+        if: steps.creds.outputs.present == 'true'
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The sha- tag of a release_tag dispatch, from the commit prepare
+      # chose (computed here: job outputs that hold image names are scrubbed).
+      - name: Short commit for the sha- tag
+        id: short_sha
+        if: steps.creds.outputs.present == 'true'
+        env:
+          CHECKOUT_REF: ${{ needs.prepare.outputs.checkout_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CHECKOUT_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::checkout_ref is not a commit SHA: ${CHECKOUT_REF}"
+            exit 1
+          fi
+          echo "short=${CHECKOUT_REF:0:7}" >> "$GITHUB_OUTPUT"
+
+      # Same tag rules as build and merge.
+      - id: meta
+        if: steps.creds.outputs.present == 'true'
+        uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf # v6.0.0
+        with:
+          images: ${{ env.QUAY_IMAGE }}
+          tags: |
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.publish_latest == 'true' }}
+            type=raw,value=main,enable=${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'release' && github.event.action == 'published') }}
+            type=raw,value=${{ needs.prepare.outputs.semver_full }},priority=900,enable=${{ needs.prepare.outputs.has_release == 'true' }}
+            type=raw,value=${{ needs.prepare.outputs.semver_minor }},enable=${{ needs.prepare.outputs.has_release == 'true' }}
+            type=raw,value=${{ needs.prepare.outputs.semver_major }},enable=${{ needs.prepare.outputs.has_release == 'true' }}
+            type=ref,event=branch,enable=${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref != 'refs/heads/main' }}
+            type=sha,enable=${{ needs.prepare.outputs.sha_is_event_commit == 'true' }}
+            type=raw,value=sha-${{ steps.short_sha.outputs.short }},enable=${{ needs.prepare.outputs.sha_is_event_commit != 'true' }}
+
+      - name: Copy the ghcr index to quay.io by digest
+        id: mirror
+        if: steps.creds.outputs.present == 'true'
+        uses: ./.github/actions/mirror-image
+        with:
+          source-image: ghcr.io/billchurch/webssh2
+          source-tag: ${{ steps.meta.outputs.version }}
+          source-digest: ${{ needs.merge.outputs.ghcr_digest }}
+          target-image: ${{ env.QUAY_IMAGE }}
+          tags: ${{ steps.meta.outputs.tags }}
+
+      # By the digest just mirrored, not the tag: another publish may move
+      # the quay tag meanwhile.
+      - name: Sign and attest (quay.io)
+        if: steps.creds.outputs.present == 'true'
+        uses: ./.github/actions/sign-image
+        with:
+          image: ${{ env.QUAY_IMAGE }}
+          digest: ${{ steps.mirror.outputs.digest }}
+
+      - name: Record that quay.io was mirrored
+        id: done
+        if: steps.creds.outputs.present == 'true'
+        run: echo "mirrored=true" >> "$GITHUB_OUTPUT"
+
+      # The job is continue-on-error, so a quay failure leaves the run green
+      # (rebuild-release-tags triggers only on a successful docker-publish).
+      # Say so loudly.
+      - name: Warn that the quay.io mirror failed
+        if: failure()
+        run: echo '::warning::The quay.io mirror failed; quay.io was not updated or not signed. Docker Hub and ghcr are unaffected. Re-run this job, or dispatch a new run.'
+
+  # Add quay.io to the release's notes, only once mirror-quay has really
+  # mirrored (merge writes the Docker section before mirror-quay runs, so it
+  # can't promise quay). A skipped or failed mirror adds nothing. It inserts
+  # a Quay.io block into merge's Docker section (after the GHCR block, plus a
+  # link under Links:), or appends the block when that section is missing.
+  # Its own marker keeps re-runs from adding it twice. contents: write edits
+  # the notes; no environment, as it uses no release secret. Image names are
+  # written here, not passed as outputs (output scrubbing).
+  release-notes-quay:
+    needs: [prepare, mirror-quay]
+    if: needs.prepare.outputs.has_release == 'true' && needs.mirror-quay.outputs.mirrored == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Non-fatal, like mirror-quay: a failed notes edit must not fail the run
+    # and so stop the base-image rebuild chain (ADR 0009). It warns instead.
+    continue-on-error: true
+    permissions:
+      contents: write
+    steps:
+      - name: Add quay.io to the release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.effective_ref_name }}
+          SEMVER_FULL: ${{ needs.prepare.outputs.semver_full }}
+          SEMVER_MINOR: ${{ needs.prepare.outputs.semver_minor }}
+          SEMVER_MAJOR: ${{ needs.prepare.outputs.semver_major }}
+          PUBLISH_LATEST: ${{ needs.prepare.outputs.publish_latest }}
+        run: |
+          set -euo pipefail
+          CURRENT_BODY=$(gh release view "$RELEASE_TAG" --json body --jq '.body')
+          QUAY_MARKER="<!-- quay-images:${SEMVER_FULL} -->"
+          if grep -qF -- "$QUAY_MARKER" <<<"$CURRENT_BODY"; then
+            echo "::notice::Quay.io block already present for ${SEMVER_FULL}; skipping"
+            exit 0
+          fi
+
+          # Same pull lines as merge's blocks: latest only when this run moved it.
+          PULLS=""
+          if [ "$PUBLISH_LATEST" = "true" ]; then
+            PULLS="docker pull quay.io/webssh2/webssh2:latest"$'\n'
+          fi
+          PULLS+=$(printf 'docker pull quay.io/webssh2/webssh2:%s\n' \
+            "$SEMVER_FULL" "$SEMVER_MINOR" "$SEMVER_MAJOR")
+          FENCE='```'
+          QUAY_LINK='- [Quay.io Repository](https://quay.io/repository/webssh2/webssh2)'
+          QUAY_BLOCK="### Quay.io
+          ${FENCE}bash
+          ${PULLS}
+          ${FENCE}
+          "
+          export QUAY_BLOCK QUAY_LINK QUAY_MARKER
+          export DOCKER_MARKER="<!-- docker-images:${SEMVER_FULL} -->"
+
+          # In merge's Docker section (the lines between its heading and its
+          # marker): the block goes before "**Image Digest:**", the link after
+          # the GHCR link, and the quay marker on the line after merge's
+          # marker (as in 6.4.2's hand-edited notes). The marker is written
+          # only once the block is in, so its presence means the insert
+          # worked. Anything else in the notes is left as it is.
+          NEW_BODY=$(printf '%s\n' "$CURRENT_BODY" | awk '
+            index($0, "## 🐳 Docker Images") == 1 { in_section = 1 }
+            in_section && !block_done && index($0, "**Image Digest:**") == 1 {
+              printf "%s\n", ENVIRON["QUAY_BLOCK"]; block_done = 1
+            }
+            { print }
+            in_section && !link_done && index($0, "- [GitHub Container Registry](") == 1 {
+              print ENVIRON["QUAY_LINK"]; link_done = 1
+            }
+            in_section && index($0, ENVIRON["DOCKER_MARKER"]) == 1 {
+              if (block_done) { print ENVIRON["QUAY_MARKER"] }
+              in_section = 0
+            }
+          ')
+          if ! grep -qF -- "$QUAY_MARKER" <<<"$NEW_BODY"; then
+            # Nowhere to insert: append the block on its own. Add the Docker
+            # Images heading only when the notes have no Docker section; a
+            # hand-edited section without "**Image Digest:**" keeps its own.
+            HEADING=""
+            if ! grep -qF -- "$DOCKER_MARKER" <<<"$CURRENT_BODY"; then
+              HEADING="## 🐳 Docker Images
+
+          "
+            fi
+            NEW_BODY="${CURRENT_BODY}
+
+          ${HEADING}${QUAY_BLOCK}
+          **Links:**
+          ${QUAY_LINK}
+
+          ${QUAY_MARKER}"
+          fi
+          printf '%s\n' "$NEW_BODY" > "${RUNNER_TEMP}/notes.md"
+          gh release edit "$RELEASE_TAG" --notes-file "${RUNNER_TEMP}/notes.md"
+
+      - name: Warn that the release notes were not updated
+        if: failure()
+        run: echo '::warning::quay.io was mirrored, but adding it to the release notes failed. Re-run release-notes-quay; its marker keeps a re-run from adding it twice.'

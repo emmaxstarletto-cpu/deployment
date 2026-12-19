@@ -1,0 +1,26 @@
+<!-- Version <%= htmlWebpackPlugin.options.version %> -->
+<!-- webssh2-client -->
+<!-- /client/src/client.htm -->
+<!DOCTYPE html>
+<html lang="en" class="h-dvh">
+  <head>
+    <title>NEXUS SSH · Secure Remote Access</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+    <link rel="icon" type="image/x-icon" href="favicon.ico">
+    <style>
+      /* Prevent white flash during initial load */
+      html, body, #app {
+        background-color: #070b14 !important;
+        color: #e8f1ff !important;
+      }
+    </style>
+    <!-- CSP-compatible config injection point: inert JSON data block read by the app -->
+    <script type="application/json" id="webssh2-config">null</script>
+    <script type="module" src="./index.tsx"></script>
+  </head>
+  <body class="h-dvh overflow-hidden text-neutral-100">
+    <!-- SolidJS app will mount here -->
+    <!-- Static status element for testing (will be replaced by SolidJS app) -->
+    <output id="status" aria-live="polite" aria-atomic="true" class="hidden">Initializing...</output>
+  </body>
+</html>

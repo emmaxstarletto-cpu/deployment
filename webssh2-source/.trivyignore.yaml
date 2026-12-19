@@ -1,0 +1,11 @@
+# Trivy ignore rules for the image scans (docker-image-scan in ci.yml and the
+# release scan in docker-publish.yml). Every entry MUST link to a SECURITY.md
+# assessment, be scoped with `paths` to where the finding is accepted, and
+# carry an `expired_at` so it comes up for review: once it passes, Trivy drops
+# the entry and the scan fails again until someone re-assesses it.
+# trivy-action takes one YAML ignore file and no plain .trivyignore with it.
+
+# No entries: the runtime image ships no package manager, so the bundled-npm
+# findings these held are gone (SECURITY.md, "No package manager in the
+# runtime image (2026-12-16)").
+vulnerabilities: []
