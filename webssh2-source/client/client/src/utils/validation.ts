@@ -24,20 +24,11 @@ function isEmailAddress(value: string): boolean {
   )
 }
 
-function isHostname(value: string): boolean {
-  return value.split('.').every((label) => HOSTNAME_LABEL.test(label))
-}
-
-function isIPv4(value: string): boolean {
-  const octets = value.split('.')
-  return octets.length === 4 && octets.every((o) => IPV4_OCTET.test(o))
-}
 function isIPv4(value: string): boolean {
   const octets = value.split('.')
   return octets.length === 4 && octets.every((o) => IPV4_OCTET.test(o))
 }
 
-// 在这里添加 isIPv6
 function isIPv6(value: string): boolean {
   const input = value.trim()
   const address =
